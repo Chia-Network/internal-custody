@@ -6,9 +6,9 @@ with open("README.md", "rt") as fh:
     long_description = fh.read()
 
 dependencies = [
-    "chia-blockchain==2.7.5",
+    "chia-blockchain==2.7.6",
     "chia_base>=0.1.5",
-    "click==8.5.0",
+    "click==8.5.1",
     "segno==1.4.1",
     "hsms==0.3.2",
 ]
