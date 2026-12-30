@@ -159,7 +159,7 @@ def test_init(monkeypatch):
                     len(await sim_client.get_coin_records_by_parent_ids([new_derivation.prefarm_info.launcher_id])) > 0
                 )
 
-        asyncio.get_event_loop().run_until_complete(check_for_launcher())
+        asyncio.run(check_for_launcher())
 
         result = runner.invoke(cli, ["sync", "--configuration", config_path, "--db-path", "./infos/"])
 
@@ -177,7 +177,7 @@ def test_init(monkeypatch):
             finally:
                 await sync_store.db_wrapper.close()
 
-        latest_singleton_record = asyncio.get_event_loop().run_until_complete(check_for_singleton_record())
+        latest_singleton_record = asyncio.run(check_for_singleton_record())
 
         # Test the other derive_root options
         result = runner.invoke(
@@ -260,7 +260,7 @@ def test_init(monkeypatch):
                 sim.pass_time(derivation.prefarm_info.withdrawal_timelock)
                 await sim.farm_block()
 
-        asyncio.get_event_loop().run_until_complete(pay_singleton_and_pass_time())
+        asyncio.run(pay_singleton_and_pass_time())
 
         result = runner.invoke(
             cli,
@@ -281,7 +281,7 @@ def test_init(monkeypatch):
             finally:
                 await sync_store.db_wrapper.close()
 
-        asyncio.get_event_loop().run_until_complete(check_for_singleton_record_and_payments())
+        asyncio.run(check_for_singleton_record_and_payments())
 
         spend_bundle_out_path: str = "./unsigned_bundle"
         result = runner.invoke(
@@ -356,9 +356,7 @@ def test_init(monkeypatch):
             finally:
                 await sync_store.db_wrapper.close()
 
-        latest_singleton_record, ach_payment = asyncio.get_event_loop().run_until_complete(
-            check_for_singleton_record_and_payment()
-        )
+        latest_singleton_record, ach_payment = asyncio.run(check_for_singleton_record_and_payment())
 
         # Attempt a rekey
         new_derivation: RootDerivation = calculate_puzzle_root(
@@ -403,7 +401,7 @@ def test_init(monkeypatch):
                 sim.pass_time(derivation.prefarm_info.rekey_increments)
                 await sim.farm_block()
 
-        asyncio.get_event_loop().run_until_complete(fast_forward())
+        asyncio.run(fast_forward())
 
         result = runner.invoke(
             cli,
@@ -440,9 +438,7 @@ def test_init(monkeypatch):
             finally:
                 await sync_store.db_wrapper.close()
 
-        latest_singleton_record, rekey_drop = asyncio.get_event_loop().run_until_complete(
-            check_for_singleton_record_and_rekey()
-        )
+        latest_singleton_record, rekey_drop = asyncio.run(check_for_singleton_record_and_rekey())
 
         db_backup_path = "./db_backup.sqlite"
 
@@ -454,7 +450,7 @@ def test_init(monkeypatch):
             async with SpendSim.managed(Path("./sim.db")) as sim:
                 return sim.block_height
 
-        REWIND_HERE: uint32 = asyncio.get_event_loop().run_until_complete(set_rewind_height())
+        REWIND_HERE: uint32 = asyncio.run(set_rewind_height())
 
         # Attempt to claw back both coins
         for i in range(0, 2):
@@ -516,7 +512,7 @@ def test_init(monkeypatch):
                 finally:
                     await sync_store.db_wrapper.close()
 
-            asyncio.get_event_loop().run_until_complete(check_for_spent_clawback())
+            asyncio.run(check_for_spent_clawback())
 
         async def rewind():
             async with SpendSim.managed(Path("./sim.db")) as sim:
@@ -527,7 +523,7 @@ def test_init(monkeypatch):
                     with open(sync_db_path, "wb") as file:
                         file.write(backup.read())
 
-        asyncio.get_event_loop().run_until_complete(rewind())
+        asyncio.run(rewind())
 
         # Attempt to complete both coins
         for i in range(0, 2):
@@ -581,7 +577,7 @@ def test_init(monkeypatch):
                 finally:
                     await sync_store.db_wrapper.close()
 
-            asyncio.get_event_loop().run_until_complete(check_for_spent_completion())
+            asyncio.run(check_for_spent_completion())
 
         # Check to see that updating the config works
         result = runner.invoke(
@@ -616,7 +612,7 @@ def test_init(monkeypatch):
                     with open(sync_db_path, "wb") as file:
                         file.write(backup.read())
 
-        asyncio.get_event_loop().run_until_complete(rewind_again())
+        asyncio.run(rewind_again())
 
         from tests.cli_clients import FullNodeClientMock, WalletClientMock
 
@@ -637,6 +633,34 @@ def test_init(monkeypatch):
         monkeypatch.setattr(FullNodeClientMock, "push_tx", record_push_tx)
         monkeypatch.setattr(WalletClientMock, "create_signed_transactions", record_create_signed_transactions)
 
+        # Complete the pending payment before the lock level increase
+        result = runner.invoke(
+            cli,
+            ["complete", "--filename", spend_bundle_out_path, "--db-path", sync_db_path],
+            input="1\n",
+        )
+        with open(spend_bundle_out_path, "r") as file:
+            completion_bundle = SpendBundle.from_bytes(bytes.fromhex(file.read()))
+        result = runner.invoke(
+            cli,
+            ["push_tx", "--spend-bundle", bytes(completion_bundle).hex(), "--fee", 100],
+        )
+        assert r"{'success': True, 'status': 'SUCCESS'}" in result.output
+        result = runner.invoke(cli, ["sync", "--db-path", sync_db_path])
+
+        async def check_for_completed_payment() -> None:
+            sync_store = await SyncStore.create(sync_db_path)
+            try:
+                records = await sync_store.get_ach_records(include_completed_coins=True)
+                assert len(records) == 1
+                assert records[0].completed
+            finally:
+                await sync_store.db_wrapper.close()
+
+        asyncio.run(check_for_completed_payment())
+        pushed_bundles.clear()
+        fee_bundles.clear()
+
         # Try a lock level increase
         result = runner.invoke(
             cli,
@@ -647,39 +671,39 @@ def test_init(monkeypatch):
                 "--db-path",
                 sync_db_path,
                 "--pubkeys",
-                ",".join(pubkey_files[0:4]),
+                ",".join(pubkey_files[0:3]),
             ],
         )
+        assert result.exit_code == 0
+        output_lines = [line for line in result.output.splitlines() if line]
+        assert any(line.startswith("Rekey to lock level 4 of 5.") for line in output_lines)
+        assert output_lines[-1].startswith("Successfully wrote spend to")
 
         # Do a little bit of a signing cermony
         lock_bundle = read_unsigned_spend(spend_bundle_out_path)
         sigs: List[BLSSignature] = [
             si.signature
-            for si in sign(lock_bundle, [BLSSecretExponent(secret_key_for_index(key)) for key in range(0, 4)])
+            for si in sign(lock_bundle, [BLSSecretExponent(secret_key_for_index(key)) for key in range(0, 3)])
         ]
         _hsms_bundle = create_spend_bundle(lock_bundle, sigs)
         signed_lock_bundle = SpendBundle.from_bytes(to_bytes(_hsms_bundle))  # gotta convert from the hsms here
 
+        async def fast_forward_lock_increase():
+            async with SpendSim.managed(Path("./sim.db")) as sim:
+                sim.pass_time(prefarm_info.rekey_increments)
+                await sim.farm_block()
+
+        asyncio.run(fast_forward_lock_increase())
+
         # Push the tx
         result = runner.invoke(
             cli,
-            [
-                "push_tx",
-                "--spend-bundle",
-                bytes(signed_lock_bundle).hex(),
-                "--fee",
-                100,
-            ],
+            ["push_tx", "--spend-bundle", bytes(signed_lock_bundle).hex(), "--fee", 100],
         )
-        assert "This spend bundle must be pushed in two steps." in result.output
-        assert "Step 1: non-ephemeral spends" in result.output
-        assert "Step 2: ephemeral spends" in result.output
-        assert result.output.count(r"{'success': True, 'status': 'SUCCESS'}") == 2
-
-        # Both steps carry a fee.  Step 2's fee is still linked to the lock coin
-        # completion announcement; step 1's fee is linked to step 1's first spend.
-        assert len(pushed_bundles) == 2
-        assert len(fee_bundles) == 2
+        assert r"{'success': True, 'status': 'SUCCESS'}" in result.output
+        assert "Step" not in result.output
+        assert len(pushed_bundles) == 1
+        assert len(fee_bundles) == 1
 
         def _coin_ids(bundle: SpendBundle) -> set:
             return {coin_spend.coin.name() for coin_spend in bundle.coin_spends}
@@ -693,16 +717,6 @@ def test_init(monkeypatch):
                 all_conditions.extend(conditions.as_python())
             return all_conditions
 
-        def _bundle_with_fee(fee_bundle: SpendBundle) -> SpendBundle:
-            fee_coin_ids = _coin_ids(fee_bundle)
-            matching = [bundle for bundle in pushed_bundles if fee_coin_ids <= _coin_ids(bundle)]
-            assert len(matching) == 1
-            return matching[0]
-
-        step_one_bundle = _bundle_with_fee(fee_bundles[0])
-        step_two_bundle = _bundle_with_fee(fee_bundles[1])
-        assert step_one_bundle != step_two_bundle
-
         announcement = find_fee_announcement(signed_lock_bundle)
         assert announcement is not None
         assert announcement.asserted_id is not None
@@ -712,37 +726,26 @@ def test_init(monkeypatch):
         assert any(
             condition[0] == ConditionOpcode.ASSERT_COIN_ANNOUNCEMENT.value
             and bytes32(condition[1]) == expected_announcement_id
-            for condition in _fee_conditions(fee_bundles[1])
-        )
-        assert announcement.asserted_id in _coin_ids(step_two_bundle)
-
-        assert any(
-            condition[0] == ConditionOpcode.ASSERT_CONCURRENT_SPEND.value
-            and bytes32(condition[1]) == step_one_bundle.coin_spends[0].coin.name()
             for condition in _fee_conditions(fee_bundles[0])
         )
+        assert announcement.asserted_id in _coin_ids(pushed_bundles[0])
 
+        async def fast_forward_lock_completion():
+            async with SpendSim.managed(Path("./sim.db")) as sim:
+                sim.pass_time(prefarm_info.rekey_clawback_period)
+                await sim.farm_block()
+
+        asyncio.run(fast_forward_lock_completion())
+
+        result = runner.invoke(cli, ["sync", "--db-path", sync_db_path])
+
+        # Try completing the lock level increase after a rekey
         result = runner.invoke(
             cli,
-            [
-                "sync",
-                "--db-path",
-                sync_db_path,
-            ],
-        )
-
-        # Try completing the payment after a rekey
-        result = runner.invoke(
-            cli,
-            [
-                "complete",
-                "--filename",
-                spend_bundle_out_path,
-                "--db-path",
-                sync_db_path,
-            ],
+            ["complete", "--filename", spend_bundle_out_path, "--db-path", sync_db_path],
             input="1\n",
         )
+        assert "LOCK LEVEL INCREASE to 4 of 5" in result.output
 
         with open(spend_bundle_out_path, "r") as file:
             completion_bundle = SpendBundle.from_bytes(bytes.fromhex(file.read()))
@@ -750,36 +753,22 @@ def test_init(monkeypatch):
         # Push the tx
         result = runner.invoke(
             cli,
-            [
-                "push_tx",
-                "--spend-bundle",
-                bytes(completion_bundle).hex(),
-                "--fee",
-                100,
-            ],
+            ["push_tx", "--spend-bundle", bytes(completion_bundle).hex(), "--fee", 100],
         )
         assert r"{'success': True, 'status': 'SUCCESS'}" in result.output
 
         # Sync up
-        result = runner.invoke(
-            cli,
-            [
-                "sync",
-                "--db-path",
-                sync_db_path,
-            ],
-        )
+        result = runner.invoke(cli, ["sync", "--db-path", sync_db_path])
 
-        async def check_for_spent_completion_again():
+        async def check_for_lock_level_four() -> uint32:
             sync_store = await SyncStore.create(sync_db_path)
             try:
-                records = await sync_store.get_ach_records(include_completed_coins=True)
-                assert len(records) == 1
-                assert records[0].completed
+                current_derivation = await sync_store.get_configuration(False, block_outdated=False)
+                return current_derivation.required_pubkeys
             finally:
                 await sync_store.db_wrapper.close()
 
-        asyncio.get_event_loop().run_until_complete(check_for_spent_completion_again())
+        assert asyncio.run(check_for_lock_level_four()) == uint32(4)
 
         # Try a slow rekey
         async def fast_forward_slow_rekey():
@@ -787,7 +776,7 @@ def test_init(monkeypatch):
                 sim.pass_time(prefarm_info.rekey_increments * 2 + prefarm_info.slow_rekey_timelock)
                 await sim.farm_block()
 
-        asyncio.get_event_loop().run_until_complete(fast_forward_slow_rekey())
+        asyncio.run(fast_forward_slow_rekey())
 
         result = runner.invoke(
             cli,
@@ -829,7 +818,7 @@ def test_init(monkeypatch):
                 sim.pass_time(prefarm_info.rekey_clawback_period)
                 await sim.farm_block()
 
-        asyncio.get_event_loop().run_until_complete(fast_forward_rekey_timelock())
+        asyncio.run(fast_forward_rekey_timelock())
 
         result = runner.invoke(
             cli,

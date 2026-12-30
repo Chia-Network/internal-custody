@@ -4,12 +4,13 @@ import math
 import time
 
 from operator import attrgetter
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import click
 
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import Program
+from chia.types.coin_spend import CoinSpend
 from chia_rs import PrivateKey, G1Element
 from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint8, uint32, uint64
@@ -21,13 +22,13 @@ from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import (
 
 from cic.cli.common import (
     get_additional_data,
-    load_db,
+    open_sync_store,
     load_pubkeys,
     to_hsm_coin_spend,
     write_unsigned_spend,
 )
 from cic.cli.record_types import SingletonRecord, ACHRecord, RekeyRecord
-from cic.cli.sync_store import SyncStore
+from cic.cli.payment_series import advance_through_previous_payments, load_previous_spend
 from cic.cli.rekey_completion import get_rekey_completion_bundle
 from cic.drivers.prefarm import (
     get_withdrawal_spend_info,
@@ -39,6 +40,7 @@ from cic.drivers.prefarm import (
 from chia_base.bls12_381 import BLSPublicKey, BLSSecretExponent
 from hsms.core.signing_hints import SumHint
 from hsms.core.unsigned_spend import UnsignedSpend
+from hsms.util.byte_chunks import chunks_for_zlib_blob
 from hsms.util.qrint_encoding import b2a_qrint
 
 
@@ -95,6 +97,16 @@ from hsms.util.qrint_encoding import b2a_qrint
     default=1000000000000,
     show_default=True,
 )
+@click.option(
+    "-ps",
+    "--previous-spends",
+    help=(
+        "A comma separated list of previously generated spend files (unsigned or signed), in the order they will "
+        "be pushed, that this spend follows. The spend is built against the singleton as it will be after they are "
+        "confirmed."
+    ),
+    default=None,
+)
 def payments_cmd(
     db_path: str,
     pubkeys: str,
@@ -104,14 +116,14 @@ def payments_cmd(
     maximum_extra_cost: Optional[int],
     amount_threshold: int,
     filename: Optional[str],
+    previous_spends: Optional[str],
 ):
     # Check to make sure we've been given a correct set of parameters
     if amount % 2 == 1:
         raise ValueError("You can not make payments of an odd amount")
 
     async def do_command():
-        sync_store: SyncStore = await load_db(db_path)
-        try:
+        async with open_sync_store(db_path) as sync_store:
             derivation = await sync_store.get_configuration(False, block_outdated=True)
             # Collect some relevant information
             current_singleton: Optional[SingletonRecord] = await sync_store.get_latest_singleton()
@@ -121,12 +133,56 @@ def payments_cmd(
             clawforward_ph: bytes32 = decode_puzzle_hash(recipient_address)
             fee_conditions: List[Program] = [Program.to([60, b""])]
 
+            current_coin: Coin = current_singleton.coin
+            current_lineage_proof = current_singleton.lineage_proof
+            absorbed_from_previous: Set[bytes32] = set()
+            previous_entries: List[Tuple[str, List[CoinSpend]]] = []
+            if previous_spends is not None and previous_spends.strip() != "":
+                previous_names: List[str] = [name.strip() for name in previous_spends.split(",")]
+                for position, name in enumerate(previous_names, start=1):
+                    if name == "":
+                        raise ValueError(f"Previous spend list entry {position} is empty; remove it and try again")
+                for name in previous_names:
+                    try:
+                        coin_spends = load_previous_spend(name)
+                    except OSError as error:
+                        raise ValueError(
+                            f"Cannot read previous spend file {name}: {error.strerror or error}"
+                        ) from error
+                    except ValueError as error:
+                        raise ValueError(f"Cannot read previous spend file {name}: {error}") from error
+                    previous_entries.append((name, coin_spends))
+                current_coin, current_lineage_proof, absorbed_from_previous = advance_through_previous_payments(
+                    current_singleton.coin,
+                    current_singleton.lineage_proof,
+                    derivation,
+                    previous_entries,
+                )
+                click.echo(
+                    f"This spend is only valid after the {len(previous_entries)} previous spend(s) are confirmed, "
+                    "in order. Each payment can be pushed no sooner than "
+                    f"{derivation.prefarm_info.withdrawal_timelock} seconds after the previous one confirms. "
+                    "Any other spend of the singleton in between invalidates this file; regenerate it.",
+                    err=True,
+                )
+
             # Get any p2_singletons to spend
             if absorb_available_payments:
                 max_num: Optional[uint32] = (
                     (uint32(0), uint32(math.floor(maximum_extra_cost / 10))) if maximum_extra_cost is not None else None
                 )
-                p2_singletons: List[Coin] = await sync_store.get_p2_singletons(amount_threshold, start_end=max_num)
+                fetch_max_num: Optional[Tuple[uint32, uint32]] = max_num
+                if max_num is not None and absorbed_from_previous:
+                    start, end = max_num
+                    fetch_max_num = (start, uint32(end + len(absorbed_from_previous)))
+                p2_singletons: List[Coin] = await sync_store.get_p2_singletons(
+                    amount_threshold, start_end=fetch_max_num
+                )
+                if absorbed_from_previous:
+                    p2_singletons = [c for c in p2_singletons if c.name() not in absorbed_from_previous]
+                    if max_num is not None:
+                        start, end = max_num
+                        p2_singletons = p2_singletons[: end - start]
                 if sum(c.amount for c in p2_singletons) % 2 == 1:
                     smallest_odd_coin: Coin = sorted(
                         [c for c in p2_singletons if c.amount % 2 == 1], key=attrgetter("amount")
@@ -137,10 +193,10 @@ def payments_cmd(
 
             # Get the spend bundle
             singleton_bundle, data_to_sign = get_withdrawal_spend_info(
-                current_singleton.coin,
+                current_coin,
                 pubkey_list,
                 derivation,
-                current_singleton.lineage_proof,
+                current_lineage_proof,
                 amount,
                 clawforward_ph,
                 p2_singletons_to_claim=p2_singletons,
@@ -168,12 +224,10 @@ def payments_cmd(
                 write_unsigned_spend(filename, unsigned_spend)
                 print(f"Successfully wrote spend to {filename}")
             else:
-                for chunk in unsigned_spend.chunk(255):
+                for chunk in chunks_for_zlib_blob(bytes(unsigned_spend), 255):
                     print(str(b2a_qrint(chunk)))
-        finally:
-            await sync_store.db_wrapper.close()
 
-    asyncio.get_event_loop().run_until_complete(do_command())
+    asyncio.run(do_command())
 
 
 @click.command("clawback", short_help="Clawback a withdrawal or rekey attempt (will be prompted which one)")
@@ -202,13 +256,19 @@ def clawback_cmd(
     filename: Optional[str],
 ):
     async def do_command():
-        sync_store: SyncStore = await load_db(db_path)
-
-        try:
+        async with open_sync_store(db_path) as sync_store:
             derivation = await sync_store.get_configuration(False, block_outdated=True)
 
             achs: List[ACHRecord] = await sync_store.get_ach_records(include_completed_coins=False)
             rekeys: List[RekeyRecord] = await sync_store.get_rekey_records(include_completed_coins=False)
+
+            for rekey in rekeys:
+                if rekey.timelock == 0:
+                    print(
+                        "Skipping lock level increase coin (timelock 0) from "
+                        f"{rekey.from_root}: not supported by this version of cic."
+                    )
+            rekeys = [rekey for rekey in rekeys if rekey.timelock != 0]
 
             # Prompt the user for the action to cancel
             if len(achs) == 0 and len(rekeys) == 0:
@@ -223,7 +283,13 @@ def clawback_cmd(
                 selectable_records[index] = ach
                 index += 1
             for rekey in rekeys:
-                print(f"{index}) REKEY from {rekey.from_root} to {rekey.to_root}")
+                if rekey.to_root == derivation.next_root:
+                    print(
+                        f"{index}) LOCK LEVEL INCREASE to {derivation.required_pubkeys + 1} "
+                        f"of {derivation.maximum_pubkeys} (REKEY from {rekey.from_root} to {rekey.to_root})"
+                    )
+                else:
+                    print(f"{index}) REKEY from {rekey.from_root} to {rekey.to_root}")
                 selectable_records[index] = rekey
                 index += 1
             selected_action = int(input("(Enter index of action to cancel): "))
@@ -296,12 +362,10 @@ def clawback_cmd(
                 write_unsigned_spend(filename, unsigned_spend)
                 print(f"Successfully wrote spend to {filename}")
             else:
-                for chunk in unsigned_spend.chunk(255):
+                for chunk in chunks_for_zlib_blob(bytes(unsigned_spend), 255):
                     print(str(b2a_qrint(chunk)))
-        finally:
-            await sync_store.db_wrapper.close()
 
-    asyncio.get_event_loop().run_until_complete(do_command())
+    asyncio.run(do_command())
 
 
 @click.command("complete", short_help="Complete a withdrawal or rekey attempt (will be prompted which one)")
@@ -323,13 +387,19 @@ def complete_cmd(
     filename: Optional[str],
 ):
     async def do_command():
-        sync_store: SyncStore = await load_db(db_path)
-
-        try:
+        async with open_sync_store(db_path) as sync_store:
             derivation = await sync_store.get_configuration(False, block_outdated=True)
 
             achs: List[ACHRecord] = await sync_store.get_ach_records(include_completed_coins=False)
             rekeys: List[RekeyRecord] = await sync_store.get_rekey_records(include_completed_coins=False)
+
+            for rekey in rekeys:
+                if rekey.timelock == 0:
+                    print(
+                        "Skipping lock level increase coin (timelock 0) from "
+                        f"{rekey.from_root}: not supported by this version of cic."
+                    )
+            rekeys = [rekey for rekey in rekeys if rekey.timelock != 0]
 
             # Prompt the user for the action to complete
             if len(achs) == 0 and len(rekeys) == 0:
@@ -349,15 +419,17 @@ def complete_cmd(
                 print(f"{prefix} PAYMENT to {encode_puzzle_hash(ach.p2_ph, 'xch')} of amount {ach.coin.amount}")
 
             for rekey in rekeys:
-                is_lock = rekey.timelock == 0
-                if is_lock or rekey.confirmed_at_time + derivation.prefarm_info.rekey_clawback_period < time.time():
+                if rekey.confirmed_at_time + derivation.prefarm_info.rekey_clawback_period < time.time():
                     prefix = f"{index})"
                     selectable_records[index] = rekey
                     index += 1
                 else:
                     prefix = "-)"
-                if is_lock:
-                    print(f"{prefix} LOCK LEVEL INCREASE from {rekey.from_root} (step 2 pending)")
+                if rekey.to_root == derivation.next_root:
+                    print(
+                        f"{prefix} LOCK LEVEL INCREASE to {derivation.required_pubkeys + 1} "
+                        f"of {derivation.maximum_pubkeys} (REKEY from {rekey.from_root} to {rekey.to_root})"
+                    )
                 else:
                     print(f"{prefix} REKEY from {rekey.from_root} to {rekey.to_root}")
             if index == 1:
@@ -404,7 +476,5 @@ def complete_cmd(
                 print(f"Successfully wrote spend to {filename}")
             else:
                 print(bytes(completion_bundle).hex())
-        finally:
-            await sync_store.db_wrapper.close()
 
-    asyncio.get_event_loop().run_until_complete(do_command())
+    asyncio.run(do_command())
