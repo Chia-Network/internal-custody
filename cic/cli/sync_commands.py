@@ -70,8 +70,11 @@ def sync_cmd(
     node_rpc_port: Optional[int],
     show: bool,
 ):
+    sync_error: Optional[Exception] = None
+
     # Start sync
     async def do_sync():
+        nonlocal sync_error
         try:
             node_client = await get_node_client(node_rpc_port)
 
@@ -125,9 +128,13 @@ def sync_cmd(
             p2_singleton_begin_sync: uint32 = current_coin_record.confirmed_block_index
             # Begin loop
             while True:
-                latest_spend: Optional[CoinSpend] = await node_client.get_puzzle_and_solution(
-                    current_coin_record.coin.name(), current_coin_record.spent_block_index
-                )
+                latest_spend: Optional[CoinSpend]
+                if current_coin_record.spent_block_index == 0:
+                    latest_spend = None
+                else:
+                    latest_spend = await node_client.get_puzzle_and_solution(
+                        current_coin_record.coin.name(), current_coin_record.spent_block_index
+                    )
                 if latest_spend is None:
                     if current_singleton.puzzle_root != prefarm_info.puzzle_root:
                         outdated: bool = await sync_store.update_config_puzzle_root(current_singleton.puzzle_root)
@@ -315,6 +322,7 @@ def sync_cmd(
         except Exception as e:
             await sync_store.db_wrapper.close()
             print(str(e))
+            sync_error = e
             return
         finally:
             node_client.close()
@@ -324,6 +332,9 @@ def sync_cmd(
         await sync_store.db_wrapper.close()
 
     asyncio.run(do_sync())
+
+    if sync_error is not None:
+        raise SystemExit(1)
 
     if show:
         show_status(db_path, False, False)
