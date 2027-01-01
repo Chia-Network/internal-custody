@@ -11,6 +11,7 @@ Replace `<TAG>` with the release tag or commit you are installing.
 - **RPC ports:** an explicit `--node-rpc-port` or `--wallet-rpc-port` is now honoured.
 - **QR output:** commands that print QR codes without `-f` work with the current `hsms` release.
 - **Python:** 3.11 to 3.14 are supported; 3.10 is not.
+- **Sync databases from 0.3.0:** if you ran `cic sync` on 0.3.0, rebuild the sync database from the configuration file. A sync database written by an interrupted 0.3.0 sync may be incomplete.
 
 ## 0. Before you start
 
@@ -18,6 +19,7 @@ Replace `<TAG>` with the release tag or commit you are installing.
 - **Target:** the release tag or commit `<TAG>`.
 - **Python:** 3.11 or newer (3.11 to 3.14 are supported).
 - **Pending lock-level increase (required):** run `cic show -db <db>` on the current install and check `REKEYS:`. If you started an `increase_security_level` with the current install and it is still listed there, complete it with the current install (`cic complete`, then `cic push_tx` and `cic sync`) before you switch. `show` lists it the same way as a normal rekey; `cic complete` labels it `LOCK LEVEL INCREASE ... (step 2 pending)`. The new version's `complete` and `clawback` skip these older lock coins, so it cannot finish or cancel the increase.
+- **Sync databases from 0.3.0:** if you ran `cic sync` on 0.3.0, rebuild the sync database from the configuration file: remove the old database and run `cic sync -c <configuration file> -db <db>`. A sync database written by an interrupted 0.3.0 sync may be incomplete.
 - **Other pending rekeys:** these carry over. No migration is needed and the new version can continue them.
 - **Payments and series:** pending payments and a pending payment series are fine; see section 5.
 - **Timing:** allow time for the read-only checks in section 3 before switching.
