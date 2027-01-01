@@ -130,7 +130,6 @@ def sync_cmd(
             if current_coin_record is None:
                 current_coin_record = await node_client.get_coin_record_by_name(current_singleton.coin.name())
 
-            p2_singleton_begin_sync: uint32 = current_coin_record.confirmed_block_index
             # Begin loop
             while True:
                 latest_spend: Optional[CoinSpend]
@@ -248,7 +247,7 @@ def sync_cmd(
                         await node_client.get_coin_records_by_puzzle_hashes(
                             [p2_singleton_ph],
                             include_spent_coins=False,
-                            start_height=p2_singleton_begin_sync,
+                            start_height=uint32(0),
                         )
                     )
                 ]
