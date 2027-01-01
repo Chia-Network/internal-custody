@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Union
 
 import click
 
+from chia.full_node.full_node_rpc_client import FullNodeRpcClient
 from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import CoinSpend
 from chia_rs import CoinRecord, G1Element
@@ -70,10 +71,17 @@ def sync_cmd(
     node_rpc_port: Optional[int],
     show: bool,
 ):
+    sync_error: Optional[Exception] = None
+
     # Start sync
     async def do_sync():
+        nonlocal sync_error
+        sync_store: Optional[SyncStore] = None
+        node_client: Optional[FullNodeRpcClient] = None
         try:
             node_client = await get_node_client(node_rpc_port)
+            if node_client is None:
+                raise ValueError("Unable to connect to the full node")
 
             if configuration is not None:
                 try:
@@ -82,11 +90,11 @@ def sync_cmd(
                 except ValueError:
                     db_config = load_prefarm_info(configuration)
                     prefarm_info = db_config
-                sync_store: SyncStore = await load_db(db_path, prefarm_info.launcher_id)
+                sync_store = await load_db(db_path, prefarm_info.launcher_id)
                 # await sync_store.db_wrapper.begin_transaction()
                 await sync_store.add_configuration(db_config)
             else:
-                sync_store: SyncStore = await load_db(db_path)
+                sync_store = await load_db(db_path)
                 prefarm_info = await sync_store.get_configuration(public=True, block_outdated=False)
                 # await sync_store.db_wrapper.begin_transaction()
 
@@ -125,9 +133,13 @@ def sync_cmd(
             p2_singleton_begin_sync: uint32 = current_coin_record.confirmed_block_index
             # Begin loop
             while True:
-                latest_spend: Optional[CoinSpend] = await node_client.get_puzzle_and_solution(
-                    current_coin_record.coin.name(), current_coin_record.spent_block_index
-                )
+                latest_spend: Optional[CoinSpend]
+                if current_coin_record.spent_block_index == 0:
+                    latest_spend = None
+                else:
+                    latest_spend = await node_client.get_puzzle_and_solution(
+                        current_coin_record.coin.name(), current_coin_record.spent_block_index
+                    )
                 if latest_spend is None:
                     if current_singleton.puzzle_root != prefarm_info.puzzle_root:
                         outdated: bool = await sync_store.update_config_puzzle_root(current_singleton.puzzle_root)
@@ -313,17 +325,24 @@ def sync_cmd(
             ]:
                 await sync_store.add_rekey_record(dataclasses.replace(outdated_rekey, completed=False))
         except Exception as e:
-            await sync_store.db_wrapper.close()
-            print(str(e))
+            if sync_store is not None:
+                await sync_store.db_wrapper.close()
+            print(f"{type(e).__name__}: {e}")
+            sync_error = e
             return
         finally:
-            node_client.close()
-            await node_client.await_closed()
+            if node_client is not None:
+                node_client.close()
+                await node_client.await_closed()
 
         # await sync_store.db_wrapper.commit_transaction()
-        await sync_store.db_wrapper.close()
+        if sync_store is not None:
+            await sync_store.db_wrapper.close()
 
     asyncio.run(do_sync())
+
+    if sync_error is not None:
+        raise SystemExit(1)
 
     if show:
         show_status(db_path, False, False)
