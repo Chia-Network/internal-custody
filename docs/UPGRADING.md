@@ -11,7 +11,7 @@ Replace `<TAG>` with the release tag or commit you are installing.
 - **RPC ports:** an explicit `--node-rpc-port` or `--wallet-rpc-port` is now honoured.
 - **QR output:** commands that print QR codes without `-f` work with the current `hsms` release.
 - **Python:** 3.11 to 3.14 are supported; 3.10 is not.
-- **Sync databases from 0.3.0:** if you ran `cic sync` on 0.3.0, run `cic sync` once with the new version after installing it (see section 4). The next successful sync finds all claimable coins.
+- **Sync databases from 0.3.0 or 0.3.1:** if you ran `cic sync` on 0.3.0 or 0.3.1, or an earlier sync was interrupted, run `cic sync` once with 0.3.2 or newer after installing it (see section 4). The next successful sync finds all claimable coins.
 
 ## 0. Before you start
 
@@ -85,7 +85,7 @@ Use the new environment (`. ~/cic-new/bin/activate`) with the real database path
 - `audit`
 - `export_config`
 
-**If you ran `cic sync` on 0.3.0:** run `cic sync -db <db>` once with the new version. It finds all claimable coins.
+**If you ran `cic sync` on 0.3.0 or 0.3.1, or an earlier sync was interrupted:** run `cic sync -db <db>` once with 0.3.2 or newer. It must exit without an error. Then check "amount to claim" with `cic show -db <db>`. No rebuild is needed.
 
 ## 5. A payment series in progress
 
